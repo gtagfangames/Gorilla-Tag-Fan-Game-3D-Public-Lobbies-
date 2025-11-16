@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gorilla Tag Fan Game 3D Explorer</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r134/three.min.js"></script>
+    <!-- Essential Firebase Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, updateDoc, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Define global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        window.firebaseInitialized = false;
+        window.db = null;
+        window.auth = null;
+        window.userId = null;
+        window.firestoreQueryPath = `/artifacts/${appId}/public/data/players`;
+        
+        setLogLevel('Debug');
+
+        async function initializeFirebase() {
+            try {
+                if (!firebaseConfig || Object.keys(firebaseConfig).length === 0) {
+                    console.error("Firebase config is missing or empty.");
+                    document.getElementById('firebase-status').textContent = "❌ Firebase Config Missing";
+                    return;
+                }
+
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                window.db = db;
+                window.auth = auth;
+
+                // 1. Authenticate
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // 2. Auth State Listener
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        window.userId = user.uid;
+                        window.firebaseInitialized = true;
+                        document.getElementById('firebase-status').textContent = `✅ Ready (UID: ${window.userId.substring(0, 8)}...)`;
+                        console.log("Firebase initialized and user signed in:", user.uid);
+                        
+                        // Start the main app logic only after auth is ready
+                        if (typeof window.initGame === 'function') {
+                            window.initGame();
+                        }
+                    } else {
+                        console.log("User signed out or failed to sign in.");
+                        document.getElementById('firebase-status').textContent = "⚠️ Authentication Failed";
+                    }
+                });
+
+            } catch (error) {
+                console.error("Error initializing Firebase:", error);
+                document.getElementById('firebase-status').textContent = `❌ Error: ${error.message.substring(0, 30)}...`;
+            }
+        }
+        initializeFirebase();
+
+        // Expose a function to save player data
+        window.savePlayerData = async (name, color, map) => {
+            if (!window.firebaseInitialized || !window.userId) {
+                console.error("Firebase not ready. Cannot save data.");
+                return;
+            }
+            try {
+                const playerDocRef = doc(db, window.firestoreQueryPath, window.userId);
+                
+                await setDoc(playerDocRef, {
+                    userId: window.userId,
+                    name: name,
+                    color: color, // Hex color string
+                    map: map,
+                    lastSeen: new Date().getTime()
+                }, { merge: true });
+
+                console.log("Player data saved/updated successfully.");
+
+            } catch (e) {
+                console.error("Error saving document: ", e);
+            }
+        };
+
+        // Expose a function to subscribe to other players' data
+        window.subscribeToPlayers = (callback) => {
+            if (!window.firebaseInitialized || !window.userId) {
+                console.error("Firebase not ready. Cannot subscribe to data.");
+                return () => {}; // Return a dummy unsubscribe function
+            }
+
+            const playersColRef = collection(db, window.firestoreQueryPath);
+            const q = query(playersColRef);
+
+            return onSnapshot(q, (snapshot) => {
+                const players = [];
+                snapshot.forEach((doc) => {
+                    // Only include data from other users, but still fetch own data
+                    players.push(doc.data());
+                });
+                callback(players);
+            }, (error) => {
+                console.error("Error listening to players collection:", error);
+            });
+        };
+    </script>
+
+    <!-- PointerLockControls script for FPS functionality -->
+    <script src="https://threejs.org/examples/js/controls/PointerLockControls.js"></script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap');
+        body { font-family: 'Inter', sans-serif; margin: 0; overflow: hidden; }
+        #app-container {
+            display: flex;
+            height: 100vh;
+            width: 100vw;
+            background-color: #1a1a1a;
+        }
+        #canvas-container {
+            flex-grow: 1;
+            position: relative;
+        }
+        #canvas-container canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+        #ui-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none; /* Allows clicks to pass through to the canvas by default */
+        }
+        .ui-panel {
+            pointer-events: auto; /* Re-enable clicks for the panel itself */
+        }
+    </style>
+</head>
+<body>
+
+<div id="app-container">
+    <div id="canvas-container">
+        <!-- THREE.js canvas will be injected here -->
+    </div>
+</div>
+
+<div id="ui-overlay">
+    <!-- Main Control Panel -->
+    <div id="control-panel" class="ui-panel absolute top-4 left-4 bg-gray-800/90 p-4 rounded-lg shadow-xl text-white w-full max-w-xs transition-all duration-300">
+        <h1 class="text-xl font-bold mb-2 text-yellow-400">Gorilla Tag Fan Explorer</h1>
+        
+        <!-- Firebase Status -->
+        <p id="firebase-status" class="text-xs mb-4 text-gray-400">
+            Connecting...
+        </p>
+
+        <!-- Name and Color Input -->
+        <div class="space-y-3">
+            <div>
+                <label for="player-name" class="block text-sm font-medium">Name</label>
+                <input type="text" id="player-name" value="PlayerMonkey" maxlength="12"
+                       class="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-white p-2 text-sm focus:ring-yellow-500 focus:border-yellow-500">
+            </div>
+            <div>
+                <label for="color-code" class="block text-sm font-medium">Color Code (000-999)</label>
+                <input type="number" id="color-code" value="500" min="0" max="999"
+                       class="mt-1 block w-full rounded-md border-gray-600 bg-gray-700 text-white p-2 text-sm focus:ring-yellow-500 focus:border-yellow-500">
+                <div id="color-preview" class="h-4 w-full mt-1 rounded-sm border border-gray-500" style="background-color: #808080;"></div>
+            </div>
+        </div>
+
+        <!-- Map Selection -->
+        <div class="mt-4">
+            <label class="block text-sm font-medium mb-1">Current Map</label>
+            <select id="map-select" 
+                    class="block w-full rounded-md border-gray-600 bg-gray-700 text-white p-2 text-sm focus:ring-yellow-500 focus:border-yellow-500">
+                <option value="Forest">Forest</option>
+                <option value="Beach">Beach</option>
+                <option value="City">City</option>
+                <option value="Mountains">Mountains</option>
+            </select>
+        </div>
+
+        <button id="lock-pointer-btn"
+                class="mt-4 w-full bg-yellow-600 hover:bg-yellow-500 text-gray-900 font-bold py-2 px-4 rounded-lg transition duration-150 shadow-lg hover:shadow-xl">
+            Click to Start / Enable Controls
+        </button>
+    </div>
+
+    <!-- Other Players List -->
+    <div class="ui-panel absolute top-4 right-4 bg-gray-800/90 p-3 rounded-lg shadow-xl text-white w-full max-w-xs transition-all duration-300">
+        <h2 class="text-lg font-bold mb-2 text-yellow-400">Other Players</h2>
+        <ul id="players-list" class="space-y-1 text-sm h-32 overflow-y-auto pr-2">
+            <li class="text-gray-400">Waiting for data...</li>
+        </ul>
+    </div>
+
+</div>
+
+<script>
+    // --- Global THREE.js variables ---
+    let scene, camera, renderer, controls;
+    let clock = new THREE.Clock();
+    let player; // Player object (used for arms and position tracking)
+    let raycaster, downVector;
+
+    // Player State
+    const playerHeight = 1.7;
+    const playerRadius = 0.5;
+    let isJumping = false;
+    let velocity = new THREE.Vector3();
+    let moveForward = false;
+    let moveBackward = false;
+    let moveLeft = false;
+    let moveRight = false;
+    let onGround = false;
+    let playerColor = '#808080';
+    let playerName = 'PlayerMonkey';
+    let currentMap = 'Forest';
+    let playerMesh; // Reference to the main visible player mesh (arms)
+    
+    // Multi-user tracking
+    const remotePlayers = new Map();
+    const mapMeshes = {};
+
+    // --- Utility Functions ---
+
+    /** Converts a 0-999 code to a hex color for black-to-white gradient. */
+    function codeToHex(code) {
+        const val = Math.max(0, Math.min(999, parseInt(code) || 0));
+        const component = Math.round((val / 999) * 255);
+        const hex = component.toString(16).padStart(2, '0');
+        return `#${hex}${hex}${hex}`;
+    }
+
+    /** Clears existing map content from the scene */
+    function clearMap() {
+        for (const [key, mesh] of Object.entries(mapMeshes)) {
+            if (scene.children.includes(mesh)) {
+                scene.remove(mesh);
+            }
+            if (mesh.geometry) mesh.geometry.dispose();
+            if (mesh.material) mesh.material.dispose();
+        }
+        // Ensure only player and controls are left
+        scene.children = scene.children.filter(child => 
+            child.name === 'Player' || 
+            child.name === 'Arm' || 
+            child.isCamera || 
+            child.isLight ||
+            child.isAudioListener ||
+            child.isPointerLockControls
+        );
+        Object.keys(mapMeshes).forEach(key => delete mapMeshes[key]);
+    }
+
+    /** Creates a simple box geometry floor */
+    function createFloor(color, sizeX, sizeZ) {
+        const geometry = new THREE.BoxGeometry(sizeX, 0.1, sizeZ);
+        const material = new THREE.MeshPhongMaterial({ color: color });
+        const floor = new THREE.Mesh(geometry, material);
+        floor.position.y = -1;
+        floor.receiveShadow = true;
+        mapMeshes.floor = floor;
+        return floor;
+    }
+
+    /** Creates a simple obstacle box */
+    function createObstacle(color, x, y, z, sizeX, sizeY, sizeZ) {
+        const geometry = new THREE.BoxGeometry(sizeX, sizeY, sizeZ);
+        const material = new THREE.MeshPhongMaterial({ color: color });
+        const obstacle = new THREE.Mesh(geometry, material);
+        obstacle.position.set(x, y + sizeY / 2 - 1, z);
+        obstacle.castShadow = true;
+        obstacle.receiveShadow = true;
+        return obstacle;
+    }
+    
+    /** Creates the map environment */
+    function createMap(mapName) {
+        clearMap();
+
+        let floorColor, structureColor, ambientIntensity = 0.5;
+        let structures = [];
+
+        switch (mapName) {
+            case 'Forest':
+                floorColor = 0x4aa02c;
+                structureColor = 0x8b4513; // Brown wood
+                structures.push(createObstacle(structureColor, 5, 0, 5, 2, 8, 2));
+                structures.push(createObstacle(structureColor, -8, 0, 0, 3, 5, 3));
+                structures.push(createObstacle(0x555555, 0, 0, -10, 15, 1, 15)); // Cave entrance
+                scene.fog = new THREE.Fog(0x88bb88, 10, 100);
+                ambientIntensity = 0.7;
+                break;
+            case 'Beach':
+                floorColor = 0xf0e68c; // Sand
+                structureColor = 0x6495ed; // Water/Blue
+                structures.push(createObstacle(structureColor, 0, 0, 10, 50, 0.5, 30)); // Ocean
+                structures.push(createObstacle(0xfff8dc, -15, 0, 0, 5, 3, 5)); // Sand castle
+                scene.fog = new THREE.Fog(0xaaddff, 1, 200);
+                ambientIntensity = 0.6;
+                break;
+            case 'City':
+                floorColor = 0x333333; // Asphalt
+                structureColor = 0x808080; // Concrete
+                structures.push(createObstacle(structureColor, 10, 0, 0, 4, 15, 4)); // Skyscraper 1
+                structures.push(createObstacle(structureColor, -15, 0, 5, 6, 10, 6)); // Skyscraper 2
+                scene.fog = new THREE.Fog(0xcccccc, 10, 150);
+                ambientIntensity = 0.4;
+                break;
+            case 'Mountains':
+                floorColor = 0x777777; // Rock/Stone
+                structureColor = 0xaaaaaa; // Snow
+                structures.push(createObstacle(structureColor, 0, 0, -15, 5, 25, 5)); // Peak 1
+                structures.push(createObstacle(structureColor, 15, 0, 10, 10, 18, 10)); // Peak 2
+                scene.fog = new THREE.Fog(0xeeeeee, 10, 250);
+                ambientIntensity = 0.8;
+                break;
+            default:
+                floorColor = 0x4aa02c;
+                structureColor = 0x8b4513;
+        }
+
+        scene.add(createFloor(floorColor, 100, 100));
+        structures.forEach(s => scene.add(s));
+
+        // Update lighting
+        const ambientLight = mapMeshes.ambientLight || new THREE.AmbientLight(0xffffff, ambientIntensity);
+        ambientLight.intensity = ambientIntensity;
+        mapMeshes.ambientLight = ambientLight;
+        if (!scene.children.includes(ambientLight)) scene.add(ambientLight);
+
+        currentMap = mapName;
+        window.savePlayerData(playerName, playerColor, currentMap);
+    }
+    
+    /** Initializes the 3D scene, camera, and renderer */
+    function initThree() {
+        const container = document.getElementById('canvas-container');
+        const width = container.clientWidth;
+        const height = container.clientHeight;
+
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87ceeb); // Light Blue Sky
+
+        camera = new THREE.PerspectiveCamera(75, width / height, 0.1, 1000);
+        camera.position.set(0, playerHeight, 0);
+
+        // Lights
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 1);
+        directionalLight.position.set(10, 20, 10);
+        directionalLight.castShadow = true;
+        scene.add(directionalLight);
+
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(width, height);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.shadowMap.enabled = true;
+        container.appendChild(renderer.domElement);
+
+        // Controls
+        controls = new THREE.PointerLockControls(camera, renderer.domElement);
+        scene.add(controls.getObject());
+
+        // Raycaster for ground detection and collision
+        raycaster = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0, -1, 0), 0, playerHeight / 2);
+        downVector = new THREE.Vector3(0, -1, 0);
+
+        // Player Arms (visible in first-person)
+        const armGeometry = new THREE.BoxGeometry(0.2, 0.6, 0.2);
+        const armMaterial = new THREE.MeshPhongMaterial({ color: 0x8b4513 }); // Brown color
+        playerMesh = new THREE.Group();
+        playerMesh.name = 'Player';
+
+        // Right Arm
+        const rightArm = new THREE.Mesh(armGeometry, armMaterial);
+        rightArm.position.set(0.3, -0.4, -0.5);
+        rightArm.rotation.x = Math.PI / 8;
+        playerMesh.add(rightArm);
+        
+        // Left Arm
+        const leftArm = rightArm.clone();
+        leftArm.position.x = -0.3;
+        playerMesh.add(leftArm);
+        
+        // Attach player arms to camera
+        camera.add(playerMesh);
+
+        // Event listeners
+        window.addEventListener('resize', onWindowResize, false);
+        document.getElementById('lock-pointer-btn').addEventListener('click', () => {
+            controls.lock();
+            document.getElementById('control-panel').classList.add('opacity-0');
+        });
+        controls.addEventListener('lock', () => { 
+            document.getElementById('lock-pointer-btn').textContent = "Controls Enabled (ESC to exit)";
+        });
+        controls.addEventListener('unlock', () => {
+             document.getElementById('lock-pointer-btn').textContent = "Click to Start / Enable Controls";
+             document.getElementById('control-panel').classList.remove('opacity-0');
+        });
+
+        document.getElementById('color-code').addEventListener('input', updatePlayerAppearance);
+        document.getElementById('player-name').addEventListener('input', updatePlayerAppearance);
+        document.getElementById('map-select').addEventListener('change', (e) => {
+            createMap(e.target.value);
+        });
+
+        setupKeyboardEvents();
+        createMap(currentMap); // Initial map setup
+        animate();
+    }
+    
+    /** Handles window resizing */
+    function onWindowResize() {
+        const container = document.getElementById('canvas-container');
+        camera.aspect = container.clientWidth / container.clientHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(container.clientWidth, container.clientHeight);
+    }
+
+    /** Updates the player's name and color, and saves to Firestore */
+    function updatePlayerAppearance() {
+        const nameInput = document.getElementById('player-name');
+        const codeInput = document.getElementById('color-code');
+        
+        playerName = nameInput.value.substring(0, 12);
+        playerColor = codeToHex(codeInput.value);
+
+        // Update visible arms color
+        playerMesh.children.forEach(arm => {
+            if (arm.isMesh) {
+                arm.material.color.set(playerColor);
+            }
+        });
+
+        // Update color preview UI
+        document.getElementById('color-preview').style.backgroundColor = playerColor;
+        
+        // Save to Firestore
+        window.savePlayerData(playerName, playerColor, currentMap);
+    }
+
+    /** Setup keyboard control mapping (W/A/S/D and Space) */
+    function setupKeyboardEvents() {
+        document.addEventListener('keydown', (event) => {
+            if (controls.isLocked) {
+                switch (event.code) {
+                    case 'KeyW': moveForward = true; break;
+                    case 'KeyS': moveBackward = true; break;
+                    case 'KeyA': moveLeft = true; break;
+                    case 'KeyD': moveRight = true; break;
+                    case 'Space': 
+                        // --- JUMP LOGIC: SPACE BAR IS JUMP ---
+                        if (onGround) {
+                            velocity.y = 10; // Jump force
+                            onGround = false;
+                        }
+                        break;
+                }
+            }
+        });
+
+        document.addEventListener('keyup', (event) => {
+            switch (event.code) {
+                case 'KeyW': moveForward = false; break;
+                case 'KeyS': moveBackward = false; break;
+                case 'KeyA': moveLeft = false; break;
+                case 'KeyD': moveRight = false; break;
+            }
+        });
+    }
+
+    // --- Physics and Animation Loop ---
+
+    /** The main game loop */
+    function animate() {
+        requestAnimationFrame(animate);
+
+        const delta = clock.getDelta();
+        const moveSpeed = 8;
+        const gravity = 30;
+
+        if (controls.isLocked) {
+            velocity.x -= velocity.x * 10.0 * delta;
+            velocity.z -= velocity.z * 10.0 * delta;
+            velocity.y -= gravity * delta; // Apply gravity
+
+            // Reset movement vector
+            let direction = new THREE.Vector3();
+            if (moveForward) direction.z -= moveSpeed;
+            if (moveBackward) direction.z += moveSpeed;
+            if (moveLeft) direction.x -= moveSpeed;
+            if (moveRight) direction.x += moveSpeed;
+
+            // Apply movement direction
+            controls.moveRight(direction.x * delta);
+            controls.moveForward(direction.z * delta);
+            
+            // Apply vertical movement (jump/gravity)
+            controls.getObject().position.y += velocity.y * delta;
+            
+            // RAYCASTING FOR GROUND DETECTION
+            const playerPosition = controls.getObject().position.clone();
+            raycaster.set(playerPosition, downVector);
+            raycaster.near = 0.1;
+            raycaster.far = playerHeight;
+            
+            // Check collisions with map meshes
+            const intersects = raycaster.intersectObjects(Object.values(mapMeshes), true);
+
+            if (intersects.length > 0) {
+                const intersection = intersects[0];
+                
+                // If we are close to the ground and moving down, stop movement
+                if (intersection.distance < playerHeight) {
+                    controls.getObject().position.y = intersection.point.y + playerHeight;
+                    velocity.y = 0;
+                    onGround = true;
+                }
+            } else {
+                 onGround = false;
+            }
+            
+            // Keep the player above the "base" ground if raycasting fails or there are no objects
+            if (controls.getObject().position.y < playerHeight) {
+                velocity.y = 0;
+                controls.getObject().position.y = playerHeight;
+                onGround = true;
+            }
+        }
+
+        renderer.render(scene, camera);
+    }
+    
+    // --- Multiplayer / Firestore Logic ---
+
+    function initMultiplayer() {
+        // Initial save
+        updatePlayerAppearance();
+
+        // Subscribe to other players
+        window.subscribeToPlayers((players) => {
+            const listEl = document.getElementById('players-list');
+            listEl.innerHTML = '';
+            
+            players.forEach(playerData => {
+                if (playerData.userId !== window.userId) {
+                    // Update remote player object in scene (simple representation: sphere)
+                    let remoteMesh = remotePlayers.get(playerData.userId);
+                    
+                    if (!remoteMesh) {
+                        const geometry = new THREE.SphereGeometry(playerRadius, 16, 16);
+                        const material = new THREE.MeshPhongMaterial({ color: playerData.color });
+                        remoteMesh = new THREE.Mesh(geometry, material);
+                        remoteMesh.castShadow = true;
+                        remoteMesh.position.y = playerHeight;
+                        scene.add(remoteMesh);
+                        remotePlayers.set(playerData.userId, remoteMesh);
+                    }
+                    
+                    // Update color/position/name display
+                    remoteMesh.material.color.set(playerData.color);
+                    
+                    const listItem = document.createElement('li');
+                    listItem.className = 'flex items-center space-x-2';
+                    listItem.innerHTML = `
+                        <span class="w-3 h-3 rounded-full" style="background-color: ${playerData.color};"></span>
+                        <span>${playerData.name || 'Unknown'} - ${playerData.map}</span>
+                    `;
+                    listEl.appendChild(listItem);
+                } else {
+                     // Still show yourself in the list (optional, but confirms sync)
+                    const listItem = document.createElement('li');
+                    listItem.className = 'flex items-center space-x-2 font-bold text-yellow-300';
+                    listItem.innerHTML = `
+                        <span class="w-3 h-3 rounded-full" style="background-color: ${playerData.color};"></span>
+                        <span>${playerData.name || 'You'} (You) - ${playerData.map}</span>
+                    `;
+                    listEl.appendChild(listItem);
+                }
+            });
+            
+            if (players.length === 0) {
+                listEl.innerHTML = '<li class="text-gray-400">No other players found.</li>';
+            }
+        });
+        
+        // This is a simplified position update. For a real multiplayer game, this would be complex.
+        // We only save basic data (name, color, map) to keep this runnable in one file.
+    }
+    
+    // Global entry point for the game initialization after Firebase is ready
+    window.initGame = () => {
+        // 1. Initialize 3D Graphics
+        initThree();
+        
+        // 2. Initialize Data and Multiplayer Sync
+        initMultiplayer();
+        
+        // Initial setup
+        updatePlayerAppearance();
+    };
+    
+</script>
+
+</body>
+</html>
